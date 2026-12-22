@@ -19,6 +19,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relaymode "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
@@ -158,20 +159,34 @@ func countGeminiBillableFunctionCalls(info *relaycommon.RelayInfo, response *dto
 	}
 }
 
+// Only native generation forwards every candidate. Other protocols can discard
+// parts during conversion, and a flat request price must not become a unit price.
+func billsGeminiImages(info *relaycommon.RelayInfo) bool {
+	return info.RelayMode == relaymode.RelayModeGemini &&
+		info.TieredBillingSnapshot != nil && info.TieredBillingSnapshot.EstimatedImageCount != nil
+}
+
 func buildUsageFromGeminiResponse(c *gin.Context, info *relaycommon.RelayInfo, response *dto.GeminiChatResponse) dto.Usage {
-	metadata := response.GetUsageMetadata()
-	if dto.HasGeminiUsageMetadataTokens(metadata) {
-		usage := buildUsageFromGeminiMetadata(metadata, info.GetEstimatePromptTokens())
-		if usage.CompletionTokens == 0 {
-			var inlineOutput geminiInlineOutput
-			inlineOutput.observe(response)
-			patchGeminiZeroCompletionUsage(c, info, &usage, geminiResponseUsageText(response), inlineOutput)
-		}
-		return usage
+	var usage *dto.Usage
+	if metadata := response.GetUsageMetadata(); dto.HasGeminiUsageMetadataTokens(metadata) {
+		mapped := buildUsageFromGeminiMetadata(metadata, info.GetEstimatePromptTokens())
+		usage = &mapped
 	}
+	perImage := billsGeminiImages(info)
 	var inlineOutput geminiInlineOutput
-	inlineOutput.observe(response)
-	usage := service.ResponseText2Usage(c, geminiResponseUsageText(response), info.UpstreamModelName, info.GetEstimatePromptTokens())
+	if perImage || usage == nil || usage.CompletionTokens == 0 {
+		inlineOutput.observe(response)
+	}
+	if perImage {
+		info.UpdateImageCount(inlineOutput.rendered)
+	}
+	if usage != nil {
+		if usage.CompletionTokens == 0 {
+			patchGeminiZeroCompletionUsage(c, info, usage, geminiResponseUsageText(response), inlineOutput)
+		}
+		return *usage
+	}
+	usage = service.ResponseText2Usage(c, geminiResponseUsageText(response), info.UpstreamModelName, info.GetEstimatePromptTokens())
 	if inlineOutput.fillZeroCompletion(usage) {
 		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	}
@@ -196,8 +211,9 @@ const (
 // its length taken from the 16-bit sample count. Other audio has no measurable
 // length here and other media is not image output, so both add nothing.
 type geminiInlineOutput struct {
-	images int
-	audio  time.Duration
+	rendered int64 // Excludes thought images even when they contribute to the token estimate.
+	images   int
+	audio    time.Duration
 }
 
 func (o *geminiInlineOutput) observe(response *dto.GeminiChatResponse) {
@@ -216,6 +232,9 @@ func (o *geminiInlineOutput) observe(response *dto.GeminiChatResponse) {
 			if strings.HasPrefix(mediaType, "image/") {
 				if strings.TrimSpace(part.InlineData.Data) != "" {
 					o.images++
+					if !part.Thought && mediaType != "image/*" {
+						o.rendered++
+					}
 				}
 				continue
 			}
@@ -393,6 +412,15 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	if streamErr != nil {
 		return usage, types.NewOpenAIError(streamErr, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
+	if billsGeminiImages(info) {
+		end := info.StreamStatus.OutcomeSnapshot()
+		// EOF without a finish reason can be a truncated response.
+		finished := end.EndReason == relaycommon.StreamEndReasonDone ||
+			(end.EndReason == relaycommon.StreamEndReasonEOF && end.Response == relaycommon.ResponseOutcomeCompleted)
+		if (finished && !end.HasErrors) || inlineOutput.rendered > int64(info.RequestedImageCount()) {
+			info.UpdateImageCount(inlineOutput.rendered)
+		}
+	}
 	if info.StreamStatus != nil && !info.StreamStatus.IsNormalEnd() {
 		logger.LogWarn(c, common.LogText("Gemini stream ended unexpectedly: %s", info.StreamStatus.Summary()))
 	}
@@ -412,6 +440,8 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 	id := helper.GetResponseID(c)
 	createAt := common.GetTimestamp()
 	finishReason := constant.FinishReasonStop
+	sawToolCall := false
+	finishEmitted := false
 	toolCallIndexByChoice := make(map[int]map[string]int)
 	nextToolCallIndexByChoice := make(map[int]int)
 
@@ -421,18 +451,25 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 		response.Id = id
 		response.Created = createAt
 		response.Model = info.UpstreamModelName
-		if response.IsToolCall() {
-			finishReason = constant.FinishReasonToolCalls
-			if info.RelayFormat == types.RelayFormatClaude {
-				for choiceIdx := range response.Choices {
-					response.Choices[choiceIdx].FinishReason = nil
-				}
-			}
-		}
+
+		hasUpstreamFinish := isStop
+		upstreamNonStopReason := ""
+		hasDelta := false
 		for choiceIdx := range response.Choices {
-			choiceKey := response.Choices[choiceIdx].Index
-			for toolIdx := range response.Choices[choiceIdx].Delta.ToolCalls {
-				tool := &response.Choices[choiceIdx].Delta.ToolCalls[toolIdx]
+			choice := &response.Choices[choiceIdx]
+			if choice.FinishReason != nil && *choice.FinishReason != "" {
+				hasUpstreamFinish = true
+				if upstreamNonStopReason == "" {
+					upstreamNonStopReason = *choice.FinishReason
+				}
+				choice.FinishReason = nil
+			}
+			choiceKey := choice.Index
+			if len(choice.Delta.ToolCalls) > 0 {
+				sawToolCall = true
+			}
+			for toolIdx := range choice.Delta.ToolCalls {
+				tool := &choice.Delta.ToolCalls[toolIdx]
 				if tool.ID == "" {
 					continue
 				}
@@ -450,10 +487,22 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 				m[tool.ID] = idx
 				tool.SetIndex(idx)
 			}
+			if choice.Delta.GetContentString() != "" ||
+				choice.Delta.GetReasoningContent() != "" ||
+				len(choice.Delta.ToolCalls) > 0 ||
+				len(choice.Delta.Annotations) > 0 {
+				hasDelta = true
+			}
+		}
+
+		if upstreamNonStopReason != "" {
+			finishReason = upstreamNonStopReason
+		} else if sawToolCall && finishReason == constant.FinishReasonStop {
+			finishReason = constant.FinishReasonToolCalls
 		}
 
 		logger.LogDebug(c, "info.SendResponseCount = %d", info.SendResponseCount)
-		if info.SendResponseCount == 0 {
+		if info.SendResponseCount == 0 && (hasDelta || hasUpstreamFinish) {
 			// send first response
 			emptyResponse := helper.GenerateStartEmptyResponse(id, createAt, info.UpstreamModelName, nil)
 			// Claude message_start is emitted from this first OpenAI chunk.
@@ -469,16 +518,11 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 					}
 					emptyResponse.Choices[0].Delta.ToolCalls = copiedToolCalls
 				}
-				finishReason = constant.FinishReasonToolCalls
 				err := handleStream(c, info, emptyResponse)
 				if err != nil {
 					logger.LogError(c, err.Error())
 				}
-
 				response.ClearToolCalls()
-				if response.IsFinished() {
-					response.Choices[0].FinishReason = nil
-				}
 			} else {
 				err := handleStream(c, info, emptyResponse)
 				if err != nil {
@@ -487,13 +531,16 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 			}
 		}
 
-		err := handleStream(c, info, response)
-		if err != nil {
-			logger.LogError(c, err.Error())
+		if hasDelta && !finishEmitted {
+			err := handleStream(c, info, response)
+			if err != nil {
+				logger.LogError(c, err.Error())
+			}
 		}
-		if isStop {
+		if hasUpstreamFinish && !finishEmitted {
 			if info.RelayFormat != types.RelayFormatClaude {
 				_ = handleStream(c, info, helper.GenerateStopResponse(id, createAt, info.UpstreamModelName, finishReason))
+				finishEmitted = true
 			}
 		}
 		return true
@@ -501,6 +548,10 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 
 	if err != nil {
 		return usage, err
+	}
+
+	if info.RelayFormat != types.RelayFormatClaude && info.SendResponseCount > 0 && !finishEmitted && !isGeminiDownstreamStop(c, info) {
+		_ = handleStream(c, info, helper.GenerateStopResponse(id, createAt, info.UpstreamModelName, finishReason))
 	}
 
 	response := helper.GenerateFinalUsageResponse(id, createAt, info.UpstreamModelName, *usage)
